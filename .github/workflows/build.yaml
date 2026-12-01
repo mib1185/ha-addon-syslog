@@ -163,7 +163,7 @@ jobs:
           fi
 
       - name: Draft or publish release
-        uses: release-drafter/release-drafter@v7.10.0
+        uses: release-drafter/release-drafter@v7.11.0
         with:
           commitish: ${{ github.sha }}
           publish: ${{ steps.tag.outputs.publish }}
