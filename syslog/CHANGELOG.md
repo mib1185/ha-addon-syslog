@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+- Fix RFC3164 timestamp: pad a single-digit day of the month with a space (`Dec  6`) instead of a zero (`Dec 06`), as required by RFC3164 section 4.1.2
+- Do not append a trailing NUL byte to RFC3164 messages sent via UDP
+- Add unit tests
+
 ## 0.6.0
 
 - Drop support for the deprecated `armhf`, `armv7` and `i386` architectures
