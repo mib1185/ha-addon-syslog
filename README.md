@@ -16,6 +16,14 @@ Or navigate to **Settings** -> **Apps** -> **Install app** -> **3 dots top right
 
 see the [docs](syslog/DOCS.md)
 
+## Development
+
+The unit tests only use the Python standard library (Python 3.11 or newer):
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
 ---
 
 ## You like my work?

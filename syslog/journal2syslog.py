@@ -5,6 +5,7 @@ import logging.handlers
 import re
 import socket
 import ssl
+import time
 from datetime import datetime
 from os import environ
 
@@ -144,6 +145,49 @@ class TlsSysLogHandler(logging.handlers.SysLogHandler):
             self.socktype = socktype
 
 
+class Rfc3164Formatter(logging.Formatter):
+    """
+    Format log records according to RFC3164 (BSD syslog)
+    TIMESTAMP HOSTNAME TAG: MSG
+    (<PRI> is prepended by the SysLogHandler)
+    """
+
+    # RFC3164 section 4.1.2 only allows these English abbreviations,
+    # so do not rely on the locale (%b)
+    MONTHS = (
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+    )
+
+    def __init__(self, hostname: str) -> None:
+        super().__init__(
+            "%(asctime)s %(ip)s %(prog)s: %(message)s",
+            defaults={"ip": hostname},
+        )
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        """
+        Local time as "Mmm dd hh:mm:ss"
+        A day of the month below 10 is padded with a space, not a zero
+        (RFC3164 section 4.1.2)
+        """
+        local = time.localtime(record.created)
+        return (
+            f"{self.MONTHS[local.tm_mon - 1]} {local.tm_mday:2d} "
+            f"{local.tm_hour:02d}:{local.tm_min:02d}:{local.tm_sec:02d}"
+        )
+
+
 class Rfc5424Formatter(logging.Formatter):
     """
     Format log records according to RFC5424
@@ -216,74 +260,96 @@ def normalize_field(value: str | bytes | list | None) -> str:
     return str(value)
 
 
-# start journal reader and seek to end of journal
-jr = journal.Reader(path="/var/log/journal")
-jr.seek_tail()
-jr.get_previous()
-
-# start logger
-logger = logging.getLogger("")
-logger.setLevel(logging.NOTSET)
-
-if SYSLOG_PROTO.lower() == "udp":
-    socktype = socket.SOCK_DGRAM
-else:
-    socktype = socket.SOCK_STREAM
-
-use_ssl = SYSLOG_SSL
-if SYSLOG_SSL and not SYSLOG_SSL_VERIFY:
-    use_ssl = ssl.create_default_context()
-    use_ssl.check_hostname = False
-    use_ssl.verify_mode = ssl.CERT_NONE
-
-syslog_handler = TlsSysLogHandler(
-    address=(SYSLOG_HOST, SYSLOG_PORT),
-    socktype=socktype,
-    ssl=use_ssl,
-    octet_counting=SYSLOG_FORMAT == "rfc5424",
-)
-if SYSLOG_FORMAT == "rfc5424":
-    formatter = Rfc5424Formatter(hostname=HAOS_HOSTNAME)
-    # trailing NUL byte would become part of MSG in RFC5424
-    syslog_handler.append_nul = False
-else:
-    formatter = logging.Formatter(
-        f"%(asctime)s %(ip)s %(prog)s: %(message)s",
-        defaults={"ip": HAOS_HOSTNAME},
-        datefmt="%b %d %H:%M:%S",
+def create_syslog_handler(
+    host: str,
+    port: int,
+    protocol: str,
+    use_ssl: bool | ssl.SSLContext,
+    syslog_format: str,
+    hostname: str,
+) -> TlsSysLogHandler:
+    """Create the handler, with the formatter and framing of the chosen syslog format"""
+    socktype = socket.SOCK_DGRAM if protocol.lower() == "udp" else socket.SOCK_STREAM
+    handler = TlsSysLogHandler(
+        address=(host, port),
+        socktype=socktype,
+        ssl=use_ssl,
+        octet_counting=syslog_format == "rfc5424",
     )
-syslog_handler.setFormatter(formatter)
-logger.addHandler(syslog_handler)
+    if syslog_format == "rfc5424":
+        handler.setFormatter(Rfc5424Formatter(hostname=hostname))
+        # trailing NUL byte would become part of MSG in RFC5424
+        handler.append_nul = False
+    else:
+        handler.setFormatter(Rfc3164Formatter(hostname=hostname))
+        # The NUL byte is only meant for traditional syslog daemons reading a
+        # local socket. For UDP the datagram already delimits the message, so
+        # a NUL would become part of MSG. For TCP it is the only trailer
+        # (RFC6587 section 3.4.2) and is kept as it was.
+        handler.append_nul = socktype == socket.SOCK_STREAM
+    return handler
 
-last_container_log_level: dict[str, int] = {}
 
-# wait for new messages in journal
-while True:
-    change = jr.wait(timeout=None)
-    for entry in jr:
-        extra = {"prog": entry.get("SYSLOG_IDENTIFIER"), "pid": entry.get("_PID")}
-        msg = normalize_field(entry.get("MESSAGE"))
-        container_name = normalize_field(entry.get("CONTAINER_NAME"))
+def main() -> None:
+    # start journal reader and seek to end of journal
+    jr = journal.Reader(path="/var/log/journal")
+    jr.seek_tail()
+    jr.get_previous()
 
-        # remove shell colors from container messages
-        if container_name:
-            msg = re.sub(r"\x1b\[\d+m", "", msg)
+    # start logger
+    logger = logging.getLogger("")
+    logger.setLevel(logging.NOTSET)
 
-        # determine syslog level
-        if not container_name:
-            priority = entry.get("PRIORITY", 6)
-            if isinstance(priority, int) and 0 <= priority <= 7:
-                log_level = LOGGING_JOURNAL_PRIORITY_TO_LEVEL_MAPPING[priority]
-            else:  # invalid client-supplied PRIORITY
+    use_ssl = SYSLOG_SSL
+    if SYSLOG_SSL and not SYSLOG_SSL_VERIFY:
+        use_ssl = ssl.create_default_context()
+        use_ssl.check_hostname = False
+        use_ssl.verify_mode = ssl.CERT_NONE
+
+    logger.addHandler(
+        create_syslog_handler(
+            SYSLOG_HOST,
+            SYSLOG_PORT,
+            SYSLOG_PROTO,
+            use_ssl,
+            SYSLOG_FORMAT,
+            HAOS_HOSTNAME,
+        )
+    )
+
+    last_container_log_level: dict[str, int] = {}
+
+    # wait for new messages in journal
+    while True:
+        change = jr.wait(timeout=None)
+        for entry in jr:
+            extra = {"prog": entry.get("SYSLOG_IDENTIFIER"), "pid": entry.get("_PID")}
+            msg = normalize_field(entry.get("MESSAGE"))
+            container_name = normalize_field(entry.get("CONTAINER_NAME"))
+
+            # remove shell colors from container messages
+            if container_name:
+                msg = re.sub(r"\x1b\[\d+m", "", msg)
+
+            # determine syslog level
+            if not container_name:
+                priority = entry.get("PRIORITY", 6)
+                if isinstance(priority, int) and 0 <= priority <= 7:
+                    log_level = LOGGING_JOURNAL_PRIORITY_TO_LEVEL_MAPPING[priority]
+                else:  # invalid client-supplied PRIORITY
+                    log_level = LOGGING_DEFAULT_LEVEL
+            elif container_name not in CONTAINER_PATTERN_MAPPING:
                 log_level = LOGGING_DEFAULT_LEVEL
-        elif container_name not in CONTAINER_PATTERN_MAPPING:
-            log_level = LOGGING_DEFAULT_LEVEL
-        elif log_level := parse_log_level(msg, container_name):
-            last_container_log_level[container_name] = log_level
-        else:  # use last log level if it could not be parsed (eq. for tracebacks)
-            log_level = last_container_log_level.get(
-                container_name, LOGGING_DEFAULT_LEVEL
-            )
+            elif log_level := parse_log_level(msg, container_name):
+                last_container_log_level[container_name] = log_level
+            else:  # use last log level if it could not be parsed (eq. for tracebacks)
+                log_level = last_container_log_level.get(
+                    container_name, LOGGING_DEFAULT_LEVEL
+                )
 
-        # send syslog message
-        logger.log(level=log_level, msg=msg, extra=extra)
+            # send syslog message
+            logger.log(level=log_level, msg=msg, extra=extra)
+
+
+if __name__ == "__main__":
+    main()
